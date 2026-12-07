@@ -73,14 +73,23 @@ import Foundation
     }
     let audio = GeneratedAudio(samples: samples, sampleRate: sr, channelCount: ch)
 
-    let decoded = try GeneratedAudio(wav: audio.wavData)
-    #expect(decoded.sampleRate == sr)
-    #expect(decoded.channelCount == ch)
-    #expect(decoded.frameCount == audio.frameCount)
-    // 16-bit quantization tolerance
-    for (a, b) in zip(samples, decoded.samples) {
-        #expect(abs(a - b) < 1e-3)
+    for (encoding, tolerance) in [(WAVEncoding.pcm16, Float(1e-4)), (.pcm24, 1e-6), (.float32, 0)] {
+        let decoded = try GeneratedAudio(wav: audio.wavData(encoding))
+        #expect(decoded.sampleRate == sr)
+        #expect(decoded.channelCount == ch)
+        #expect(decoded.frameCount == audio.frameCount)
+        #expect(zip(samples, decoded.samples).allSatisfy { abs($0 - $1) <= tolerance }, "\(encoding)")
     }
+}
+
+/// Float keeps what is past full scale; the integer encodings clip it.
+@Test func floatWAVKeepsOvers() throws {
+    let audio = GeneratedAudio(samples: [1.25, -1.5, 0.5, 0], sampleRate: 44_100, channelCount: 2)
+    #expect(try GeneratedAudio(wav: audio.wavData()).samples == [1.25, -1.5, 0.5, 0])
+    #expect(try GeneratedAudio(wav: audio.wavData(.pcm24)).samples.map { ($0 * 1000).rounded() } == [1000, -1000, 500, 0])
+    let header = audio.wavData()
+    #expect(header[20] == 3 && header[34] == 32, "IEEE float, 32 bits")
+    #expect(WAVEncoding(bits: 24) == .pcm24 && WAVEncoding(bits: 8) == nil)
 }
 
 @Test func generatedAudioDurationIsCorrect() {

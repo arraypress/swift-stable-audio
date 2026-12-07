@@ -4,7 +4,7 @@ One Swift API for **text-to-audio** — sound effects and music — across tiers
 
 For macOS and iOS. Same shape as [LLMKit](https://github.com/arraypress/swift-llm) and the TTS library — a model registry + engines behind one protocol.
 
-**Version 2.0.0.** On-device generation is now Stability AI's own MLX
+**Version 2.1.0.** On-device generation is now Stability AI's own MLX
 inference for Stable Audio 3, ported from Python to Swift and running their
 published `.npz` weights directly — no conversion, no Python, no Core AI.
 
@@ -51,7 +51,7 @@ let engine = try MLXEngine(model: .sa3Medium, folder: mlxFolder)   // precision:
 let audio = try await engine.generate(
     prompt: "loud rain on a tin roof",
     options: GenerationOptions(seconds: 10, seed: 3))
-try audio.wavData.write(to: url)
+try audio.wavData().write(to: url)   // 32-bit float WAV; .pcm24 / .pcm16 on request
 ```
 
 Nothing loads in `init` beyond checking the files are there. Each clip loads

@@ -18,7 +18,7 @@ import StableAudioKit
 /// let engine = try MLXEngine(model: .sa3Medium, folder: mlxFolder)
 /// let audio = try await engine.generate(prompt: "loud rain on a tin roof",
 ///                                       options: GenerationOptions(seconds: 10, seed: 3))
-/// try audio.wavData.write(to: url)
+/// try audio.wavData().write(to: url)   // 32-bit float; .pcm24 or .pcm16 to ask
 /// ```
 public final class MLXEngine: AudioGenEngine, @unchecked Sendable {
 

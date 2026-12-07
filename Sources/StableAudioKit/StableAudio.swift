@@ -12,7 +12,7 @@ import Foundation
 /// ```swift
 /// let gen = StableAudio(RemoteEngine(.elevenLabsSoundEffects(apiKey: key)))
 /// let audio = try await gen.generate("thunder rolling over a city", seconds: 8)
-/// try audio.wavData.write(to: url)
+/// try audio.wavData().write(to: url)   // 32-bit float; .pcm24 or .pcm16 to ask
 /// ```
 public struct StableAudio: Sendable {
 
