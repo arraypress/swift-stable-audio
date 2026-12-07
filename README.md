@@ -1,101 +1,103 @@
 # StableAudioKit
 
-One Swift API for **text-to-audio** — sound effects and music — across tiers: **on-device** (Stable Audio 3, via Apple's Core AI or MLX) or **cloud** (ElevenLabs / Stability). Program against one protocol; the model and the tier become a swappable choice, not a rewrite.
+One Swift API for **text-to-audio** — sound effects and music — across tiers: **on-device** (Stable Audio 3 via MLX) or **cloud** (ElevenLabs / Stability). Program against one protocol; the model and the tier become a swappable choice, not a rewrite.
 
 For macOS and iOS. Same shape as [LLMKit](https://github.com/arraypress/swift-llm) and the TTS library — a model registry + engines behind one protocol.
+
+**Version 2.0.0.** On-device generation is now Stability AI's own MLX
+inference for Stable Audio 3, ported from Python to Swift and running their
+published `.npz` weights directly — no conversion, no Python, no Core AI.
 
 ## Engines
 
 | Engine | Tier | What it is |
 |---|---|---|
-| **`CoreAIEngine`** | on-device | Stable Audio 3 through **Apple's Core AI** (macOS 27 / iOS 27), running the published `.aimodel` exports ([small-sfx](https://huggingface.co/arraypress/stable-audio-3-small-sfx-coreai), [small-music](https://huggingface.co/arraypress/stable-audio-3-small-music-coreai), [medium](https://huggingface.co/arraypress/stable-audio-3-medium-coreai)). Bit-identical to the exports' own `example.py`. Steps, guidance and negative prompts. |
-| **`MLXEngine`** | on-device | Stable Audio 3 (small-sfx / small-music / medium) via MLX — Mac + iPhone. Runs the full ported pipeline: T5Gemma → DiT ×8 ping-pong → decoder. Needs locally converted weights. |
+| **`MLXEngine`** | on-device | Stable Audio 3 (small-sfx, small-music, medium) through MLX on Apple Silicon: a faithful port of Stability's `sa3_mlx.py` — T5Gemma → DiT under the ping-pong sampler → SAME decoder. Text-to-audio, audio-to-audio, inpainting, guidance with a negative prompt. |
 | **`RemoteEngine`** | cloud | any HTTP text-to-audio endpoint — **ElevenLabs Sound Effects/Music**, Stability API, or your own proxy |
 
 ## Products
 
 | Product | Contents |
 |---|---|
-| `StableAudioKit` | Core: model registry, `GenerationOptions`, `GeneratedAudio` (WAV + post-processing), `RemoteEngine`, the engine protocol, `SATokenizer`, and the host-side sampler maths (`PingPongSampler`, `GaussianNoise`, `ClipPlan`) |
-| `StableAudioKitCoreAI` | `CoreAIEngine` — the `.aimodel` exports through Core AI. No MLX. Its types are `@available(macOS 27, iOS 27)`; the package floor stays at 26 |
-| `StableAudioKitMLX` | `MLXEngine` + the ported nets (`SADiT`, `SADecoder`, `SAT5Gemma`, `SAPipeline`) |
-| `StableAudioKitGemma` | `GemmaTokenizer` (the T5Gemma tokenizer, via swift-transformers). Depends on the core only since 1.2.0, so Core AI users pull no MLX |
+| `StableAudioKit` | Core, no dependencies: model registry (`StableAudioModel`, with each model's `MLXFiles`), `GenerationOptions`, `GeneratedAudio` (WAV + post-processing), `ClipPlan`, `RemoteEngine`, the `AudioGenEngine` protocol |
+| `StableAudioKitMLX` | `MLXEngine`, `StableAudio3Pipeline` (stage by stage, with an observer), `T5GemmaEncoder`, `SentencePieceTokenizer`, `NPZArchive`. Depends on mlx-swift 0.33 only |
 
-## Model registry
+## Models and weights
 
-| Model | Kind | Max | On-device | Notes |
-|---|---|---|---|---|
-| `.sa3SmallSFX` ⭐ | SFX | 120s | ✅ Mac + iPhone | dedicated SFX, T5Gemma, ~1s/clip. ~3.5 GB fp16 / ~0.9 GB 8-bit |
-| `.sa3SmallMusic` | music | 120s | ✅ Mac + iPhone | music sibling, identical architecture |
-| `.sa3Medium` | general | 380s | Mac | top open quality (2B). ~2.4 GB converted; heavier decoder |
-| `.legacyOpenSmall` | general | 12s | — | older architecture, cloud/reference only |
-| `.legacyOpen1_0` | general | 47s | — | legacy full-diffusion, cloud/reference only |
+All weights come from one public repository, [`stabilityai/stable-audio-3-optimized`](https://huggingface.co/stabilityai/stable-audio-3-optimized), folder `MLX/` (Stability AI Community License + Gemma Terms). `StableAudioModel.mlxFiles` names them: `required` for text-to-audio, `all` adds the encoder for audio input.
 
-`.all` = `[.sa3SmallSFX, .sa3SmallMusic, .sa3Medium]`.
+| Model | Kind | Max | Files (text-to-audio) | + audio input | Download |
+|---|---|---|---|---|---|
+| `.sa3Medium` | general | 380 s | `t5gemma_f16.npz`, `dit_medium_f16.npz`, `same_l_decoder_f32.npz` | `same_l_encoder_f32.npz` | 5.2 GB (+1.7) |
+| `.sa3SmallSFX` ⭐ | SFX | 120 s | `t5gemma_f16.npz`, `dit_sm-sfx_f16.npz`, `same_s_decoder_f32.npz` | `same_s_encoder_f32.npz` | 1.7 GB (+0.2) |
+| `.sa3SmallMusic` | music | 120 s | `t5gemma_f16.npz`, `dit_sm-music_f16.npz`, `same_s_decoder_f32.npz` | `same_s_encoder_f32.npz` | 1.7 GB (+0.2) |
+| `.legacyOpenSmall`, `.legacyOpen1_0` | general | 12 s / 47 s | — (cloud/reference only) | | |
+
+`.all` = `[.sa3SmallSFX, .sa3SmallMusic, .sa3Medium]`. The text encoder is shared.
+
+**Precisions** — as Stability's runner: the transformer in fp16 (default) or
+fp32 (`precision: .float32`, cast from the fp16 file at load), the codec in
+fp32, T5Gemma in fp16.
 
 ## Usage
 
-**On-device (Core AI, macOS 27 / iOS 27):**
-```swift
-import StableAudioKit
-import StableAudioKitCoreAI
-import StableAudioKitGemma
-
-// An export folder from huggingface.co/arraypress/stable-audio-3-small-sfx-coreai:
-// small-sfx.aimodel/ and tokenizer/.
-let tokenizer = try await GemmaTokenizer(modelFolder: folder.appending(path: "tokenizer"))
-let engine = try await CoreAIEngine(contentsOf: folder.appending(path: "small-sfx.aimodel"),
-                                    model: .sa3SmallSFX, tokenizer: tokenizer)
-
-let audio = try await engine.generate(
-    prompt: "loud crackling campfire with crickets",
-    options: GenerationOptions(seconds: 8, seed: 7))
-try audio.wavData.write(to: url)
-
-// Guidance and a negative prompt (each step then runs the transformer twice):
-GenerationOptions(seconds: 8, cfgScale: 3, negativePrompt: "music, melody")
-```
-
-The first load of an asset in a program compiles it for the device and caches
-the result (`~/Library/Caches/coreai-cache/<OS build>/<program>/`) — measured
-below; later loads take seconds.
-
-**On-device (MLX):**
 ```swift
 import StableAudioKit
 import StableAudioKitMLX
-import StableAudioKitGemma
 
-// Tokenizer files = the t5gemma-b-b-ul2 tokenizer.json/config placed in a folder.
-let tokenizer = try await GemmaTokenizer(modelFolder: tokenizerDir)
-
-let engine = MLXEngine(.sa3SmallSFX, tokenizer: tokenizer)
-try engine.prepare(weightsFile: weightsURL)   // converted clean-keyed safetensors (fp16 or 8-bit)
+// A folder holding the model's MLXFiles (e.g. a Hugging Face snapshot's MLX/).
+let engine = try MLXEngine(model: .sa3Medium, folder: mlxFolder)   // precision: .float16, keepLoaded: false
 
 let audio = try await engine.generate(
-    prompt: "crackling campfire at night with crickets",
-    options: GenerationOptions(seconds: 7))
-try audio.wavData.write(to: url)              // lossless WAV, no extra deps
+    prompt: "loud rain on a tin roof",
+    options: GenerationOptions(seconds: 10, seed: 3))
+try audio.wavData.write(to: url)
 ```
 
-**Seeds:** the same prompt, options and seed give byte-identical audio. With no
-seed the engine draws a random one (in `GenerationOptions.seedRange`,
-0–4294967295) for each generation and reports it on the result, so any take
-can be made again:
+Nothing loads in `init` beyond checking the files are there. Each clip loads
+each net for its stage and lets it go before the next, as Stability's runner
+does, so only one is resident at a time; `keepLoaded: true` keeps them all for
+faster batches at more memory.
+
+**Modes** (`GenerationOptions.mode` reports which):
+
+```swift
+// Text-to-audio, with guidance and a negative prompt (the transformer then
+// runs on a batch of two each step). cfgScale 1 = no guidance (the default).
+GenerationOptions(seconds: 8, cfgScale: 3, apg: 1, negativePrompt: "music, speech")
+
+// Audio-to-audio: start from a clip (44.1 kHz, mono or stereo) mixed with
+// noise at initNoiseLevel (σmax, 0.01…1; lower keeps more of the clip).
+GenerationOptions(seconds: 10, initAudio: clip, initNoiseLevel: 0.7)
+
+// Inpainting: regenerate 3–6 s of the clip, keep the rest.
+GenerationOptions(seconds: 10, initAudio: clip, inpaintRange: 3 ..< 6)
+```
+
+Audio input needs the model's encoder file. `steps` defaults to 8; `apg`
+(adaptive projected guidance, 0…1) applies only with `cfgScale > 1`.
+
+**Seeds:** the same prompt, options and seed give identical audio — and the
+same audio as Stability's Python runner (same MLX RNG: noise from
+`key(seed)`, the sampler's from `key(seed + 1)`). With no seed the engine
+draws a random one in `GenerationOptions.seedRange` (0–4294967295) and
+reports it on the result:
 
 ```swift
 let audio = try await engine.generate(prompt: "loud metallic clang", options: .init(seconds: 3))
-print(audio.seed!)   // e.g. 2918401177 — pass it back as GenerationOptions(seed:) to repeat it
+print(audio.seed!)   // pass it back as GenerationOptions(seed:) to repeat it
 ```
 
-Up to 1.0.0, no seed meant seed 0, so every unseeded run made the same sound.
-
-**Which weights:** generation is deterministic for one weights file, so a
-caller that saves settings to replay later should pin the file too.
-`StableAudioWeights.sha256(of:)` digests it (an 8-bit and an fp32 conversion
-of one revision make different audio), and `StableAudioWeights.source(of:)`
-reads the upstream repository and revision `Tools/convert_stream.py
---source=REPO@REVISION` records in the safetensors header.
+**Length:** the clip is generated at the length the model is told, then cut
+to the seconds asked for. Medium is told exactly the seconds asked for. The
+small models come back as full-scale noise at some lengths, whatever the
+prompt or seed: 0.2–1.3 s, 1.6–1.8, 2.2, 2.8, 3.8, 4.6–4.8 and 7.2 among the
+lengths scanned, and Stability's runner does the same. Whole seconds from 8
+up all came back clean, so the small models are told a whole number of
+seconds, at least 8 (`MLXEngine.toldSeconds`). As a last guard, a take that
+comes back mostly full-scale (`MLXEngine.isBroken`) is made once more, told a
+second longer; `engine.lastRun` reports what was told and whether it was
+retried. (1.x generated at least 23.8 s plus 3 s of margin.)
 
 **Loops:**
 ```swift
@@ -107,6 +109,10 @@ GenerationOptions(seconds: 8, loop: true)
 GenerationOptions(seconds: 6, loop: true, loopBPM: 138)
 ```
 
+**Stage by stage:** `StableAudio3Pipeline.render(_:observer:)` returns planar
+stereo and reports every stage (`tokens`, `t5`, `cross_attn`, `global_cond`,
+`noise`, `step_N`, `latents`, `patches`, `audio`, `timing:<stage>`).
+
 **Cloud (ElevenLabs):**
 ```swift
 let gen = StableAudio(RemoteEngine(.elevenLabsSoundEffects(apiKey: key)))
@@ -115,89 +121,101 @@ let mp3 = try await (gen.engine as! RemoteEngine)
 try mp3.write(to: url)
 ```
 
-## How the Core AI path works
+## Shipping a binary: MLX's Metal library
 
-The exports hold the networks as named functions — `condition`, `denoise` (any
-length), and a ladder of fixed-length `decode_N` / `encode_N` — and everything
-between the calls runs on the host, transcribed from the exports' own
-`example.py`: the log-SNR schedule, the ping-pong sampler (required: Euler
-clips), vanilla guidance blended on the host, the shortest decoder that holds
-the latent (zero-padded, then trimmed). Clips are generated in a window of at
-least 256 latent frames (23.8 s) — shorter windows give gross high-frequency
-junk — with 3 s of margin past what is kept, and the conditioner is told the
-window's length, as in training. Noise is a seeded xoshiro256** + Box–Muller
-stream (`GaussianNoise`), so a seed repeats on every Mac; `render(…noise:)`
-takes any `LatentNoise` for checks like the one below.
+A plain `swift build` puts `mlx-swift_Cmlx.bundle` (holding
+`Contents/Resources/default.metallib`) beside each binary, and MLX loads it
+from there. Ship the binary together with that bundle. No Xcode and no Python
+`mlx.metallib` needed.
 
-**Parity with `example.py`** (small-sfx, "loud crackling campfire with
-crickets", 24 s window = 258 frames, seed 7, 8 steps, the same numpy noise fed
-to both; `Tools/coreai_parity.py` + `sa-coreai parity`):
+## Parity with Stability's Python runner
 
-| Stage | Cosine | SNR | Max abs diff |
+Same prompt, seed, steps and length through `sa3_mlx.py` (mlx 0.32.5) and
+`sa3-mlx` (mlx-swift 0.33.0 = MLX 0.32.4), every stage dumped and compared
+(max |Δ|, and SNR with Python as the signal). The RNG is MLX's in both, so the
+initial noise is generated, not injected. M3 Max, 2026-12-07.
+
+| Stage | medium fp16 | medium fp32 | small-sfx |
 |---|---|---|---|
-| Token ids, mask | 1 | identical | 0 |
-| Conditioner (`cross_attn_cond`, `global_cond`) | 1.000000000 | identical | 0 |
-| One DiT step (v at t₀) | 1.000000000 | identical | 0 |
-| Decoder (on Python's final latent) | 1.000000000 | identical | 0 |
-| **Final audio** | **1.000000000** | **identical** | **0** |
-| Final audio, `--cfg 3` + negative prompt | 0.999999997 | 82.5 dB | 3.6e-5 |
+| Token ids (+ 21-prompt tokenizer check) | identical | identical | identical |
+| T5Gemma output | identical | identical | identical |
+| Cross-attention / global conditioning | identical | identical | identical |
+| Initial noise | identical | 3.0e-8 · 186 dB | identical |
+| Latent after step 1 | 2.4e-7 · 154 dB | 2.4e-7 · 153 dB | 2.4e-7 · 150 dB |
+| Latent after step 4 | 1.1e-6 · 135 dB | 8.3e-7 · 136 dB | 2.2e-6 · 129 dB |
+| Latent after step 8 (final) | 1.0e-5 · 114 dB | 1.2e-5 · 114 dB | 1.9e-5 · 113 dB |
+| Audio | 1.2e-5 · 98.8 dB | 1.3e-5 · 98.9 dB | 8.6e-5 · 83.5 dB |
 
-Bit-identical without guidance: the host arithmetic runs in float64 between
-network calls, as numpy does. With guidance the export's `guide` sees a float32
-latent on the first step where this sees float64 — 82.5 dB apart.
-
-**Measured on an M3 Max (36 GB), small-sfx**, one clip per process unless
-noted:
-
-| | Core AI (fp32 export) | MLX (fp32 conversion) |
+| Mode (medium fp16 unless noted) | Final latent | Audio |
 |---|---|---|
-| First load in a program | 15–20 min (compiles every function) | none |
-| Compiled copy on disk | 6.5 GB per program | none |
-| Later loads | 3–9 s | ~2 s |
-| 2 s clip (23.8 s window) | 4–7 s for the first clip in a process, 1.0 s for each one after | 2.1 s (5 s window) |
-| 30 s / 60 s / 120 s clip | 5.6 s / 6.2 s / 9.7 s | 1.0 s / 2.6 s / — |
-| Peak memory, 2–120 s | **2.9–3.3 GB** (4.7 GB for a batch of three) | 4.5 GB (2 s) → 9.6 GB (60 s) |
+| Audio-to-audio, init noise 0.7 (encoder output: 5.9e-5 · 109 dB) | 8.8e-6 · 114.5 dB | 1.2e-5 · 102.3 dB |
+| Inpainting 3–6 s of a 10 s clip | 9.8e-4 · 85.8 dB | 2.8e-4 · 79.4 dB |
+| CFG 3, no negative prompt, 7 s | 1.4e-2 · 60.0 dB | 1.1e-2 · 49.5 dB |
+| small-sfx, CFG 4 + negative prompt, APG 0.5, 12 steps | 5.6e-2 · 56.0 dB | 2.5 · 12.7 dB |
 
-Core AI's memory is flat because the decoder runs at fixed lengths and the
-weights stay float32 on the GPU without a second copy; MLX grows with the
-decoder's attention. The first clip in each process pays a few seconds of
-warm-up (mostly the first decode); a batch amortises it.
+Every op was compared on its own: all are bit-identical to pip MLX except
+`fast.rope`, which differs in the last bit (≤ 4.8e-7 on unit inputs) —
+most likely the Metal library's build flags (pip MLX compiles its kernels
+with `-fno-fast-math`; SwiftPM compiles mlx-swift's with Metal's defaults).
+That last bit is the whole difference. Python run against itself with a
+last-bit-different RoPE moves exactly as far: SAME-S decoder 83.2 dB (Swift
+83.0 dB on the same latents), inpainting 81.4 dB final latent / 79.5 dB
+audio, CFG 3 60.7 dB / 50.2 dB, CFG 4 + negative 56.7 dB / 15.1 dB. Strong
+guidance amplifies rounding step by step, and CFG 4 drives small-sfx to
+audio peaks of 10 (far out of range), where the decoder is chaotic: there Python differs
+from itself as much as from Swift.
 
-## How the MLX path works
+## Speed and memory
 
-The full Stable Audio 3 pipeline was reverse-engineered from `stable-audio-tools`, reimplemented in MLX-Python and numerically matched to PyTorch (decoder 2.7e-5, DiT 1.1e-4, end-to-end audio 8.7e-4), then transcribed 1:1 to MLX-Swift and **runtime-validated on the Metal GPU**. One parameterised codebase (`SADiT`/`SADecoder` infer dims from the weights) runs small **and** medium.
+Whole process, one clip, `/usr/bin/time -l` (wall time and peak memory
+footprint), "rain on a tin roof", seed 3, 8 steps, transformer fp16. Python
+and Swift alternated, three warm runs each, one job at a time; median (fastest
+in brackets). M3 Max 36 GB, 2026-12-07 — other work was using the GPU, so
+absolute times are high (a quiet machine does medium 10 s in 2.2–2.5 s
+either way); compare the columns.
 
-- **End-of-clip artifact:** the model puts a tone on its final latent frame, so generation renders a few seconds of margin and crops back — the artifact lands in the discarded tail, not the audible clip.
-- **iPhone:** 8-bit quantization (`quant.bits` metadata) is near-lossless and dequantizes to fp16 at load. 4-bit is too aggressive for this diffusion model.
-- **Weights** are converted to a single clean-keyed safetensors with `Tools/convert_stream.py` (numpy only; `--source=REPO@REVISION` records where they came from); `MLXEngine` splits by prefix (`dit.`/`dec.`/`t5.`) and builds the pipeline. fp32 output loads as-is; 8-bit files (`quant.bits`) dequantize at load.
+| | Python wall | Swift wall | Python peak | Swift peak |
+|---|---|---|---|---|
+| medium, 10 s | 6.53 s (5.75) | 5.85 s (5.64) | 4.39 GB | 4.25 GB |
+| medium, 30 s | 11.60 s (8.60) | 9.02 s (8.55) | 4.34 GB | 4.20 GB |
+| medium, 60 s | 12.31 s (12.24) | 12.49 s (12.42) | 5.30 GB | 4.94 GB |
+| medium, 120 s | 25.30 s (23.62) | 26.70 s (24.27) | 6.61 GB | 6.23 GB |
+| small-sfx, 10 s | 1.88 s (1.87) | 1.86 s (1.81) | 1.99 GB | 1.94 GB |
+| medium fp32, 10 s | 3.35–3.46 s | 3.33–3.42 s | 6.65 GB | 6.12 GB |
 
-## Executables
+The GPU work is the same graph, so MLX's own peak is identical (3.89 GB for
+medium 10 s in both); Swift's process is ~0.1–0.5 GB lighter than Python's.
+`keepLoaded: true` takes small-sfx 10 s from ~1.1 s to ~0.8 s per clip after
+the first, at 2.4 GB.
 
-`sa-coreai` (Core AI: `info`, `generate`, `parity`), `sa-audio`, `sa-generate` (text→WAV), `sa-validate` (net-vs-fixture GPU check), `sa-tokenize`. See `Package.swift`.
+## `sa3-mlx` (driver)
 
-> **Note:** a plain `swift build` puts `mlx-swift_Cmlx.bundle` (holding MLX's `default.metallib`) beside each binary, and MLX loads it from there — ship the binary together with that bundle. No Xcode and no Python `mlx.metallib` needed (measured 2026-09-03, and again 2026-10-15 with `sfx`).
-
-## Status
-- ✅ **Core + `RemoteEngine`** — built, 31 offline unit tests (`swift test`; no GPU, no weights).
-- ✅ **`CoreAIEngine`** (1.2.0) — the published Core AI exports, bit-identical to their `example.py`; what `sfx` 0.3.0 runs.
-- ✅ **`MLXEngine`** — all three SA3 models generate end-to-end, runtime-validated on GPU; loops, margin-crop, and 8-bit quantization landed.
-- ✅ **`GemmaTokenizer`** — byte-identical token ids to the reference.
-- 🔜 **Audio in** — continuation and inpainting through the exports' `encode_N` functions (`example.py --init-audio`); `render` already takes the `local_add_cond` it needs.
-- 🔜 **MLX weight download** (today: a local converted safetensors). The Core AI exports are on Hugging Face and `sfx` fetches them.
+```bash
+swift build -c release --product sa3-mlx
+sa3-mlx generate --model medium|sm-sfx|sm-music --prompt "…" --seconds 10 --seed 3 \
+        [--steps 8] [--cfg 1] [--apg 1] [--negative "…"] [--precision fp16|fp32] \
+        [--init-audio in.wav] [--init-noise-level 1] [--inpaint 3,6] \
+        [--noise noise.npy] [--dump DIR] [--keep-loaded] [--repeat N] [--out out.wav]
+sa3-mlx tokenize "prompt" …           # token ids as JSON
+```
+`--folder` defaults to `$SA3_MLX_FOLDER`, then the Hugging Face cache. `--dump`
+writes every stage as `.npy`; `--out` writes 16-bit WAV exactly as Stability's
+`save_wav` (no fades).
 
 ## Requirements
-- macOS 26+ / iOS 26+ · Swift 6.2+ (`CoreAIEngine`: macOS 27 / iOS 27)
-- `CoreAIEngine`: an export folder from Hugging Face (`.aimodel` + `tokenizer/`; Stability AI Community License + Gemma Terms).
-- `MLXEngine`: converted Stable Audio weights + the T5Gemma tokenizer files (Stability Community License + Gemma Terms).
+- macOS 26+ / iOS 26+ on Apple Silicon · Swift 6.2+
+- `MLXEngine`: the model's files from `stabilityai/stable-audio-3-optimized/MLX` (Stability AI Community License + Gemma Terms).
 - `RemoteEngine`: a provider API key.
 
 ## Testing
 ```bash
 swift test
 ```
+Tests needing the weights (in `$SA3_MLX_FOLDER` if set, else the Hugging Face
+cache) or MLX's Metal library skip without them.
 
 ## License
-MIT — see LICENSE. (Model weights carry their own licenses.)
+MIT — see LICENSE. `StableAudioKitMLX` ports Stability AI's MIT-licensed MLX runner; its notice is in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Model weights carry their own licenses.
 
 ## Author
 Created by David Sherlock ([ArrayPress](https://github.com/arraypress)) in 2026.

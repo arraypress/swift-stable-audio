@@ -2,16 +2,21 @@
 //  ClipPlan.swift
 //  StableAudioKit
 //
-//  What an engine keeps of what it generates, and how it finishes it: the
-//  samples asked for (snapped to whole bars for a musical loop), then a
-//  loop crossfade or a de-click fade. Shared by the MLX and Core AI engines
-//  so a clip is cut the same way whichever one made it.
+//  What an engine generates, what it keeps of it, and how it finishes it:
+//  the samples asked for (snapped to whole bars for a musical loop), then a
+//  loop crossfade or a de-click fade. Engine-independent, so a clip is cut
+//  the same way whichever engine made it.
 //
 
 import Foundation
 
 /// How much of a generation to keep and how to finish it.
 public struct ClipPlan: Sendable, Equatable {
+
+    /// Seconds to generate — and to tell the model the clip lasts: the
+    /// request's length, or for a musical loop the whole bars plus the
+    /// de-click crossfade.
+    public let generationSeconds: Double
 
     /// Frames (per channel) to keep from the start of the generation.
     public let keepFrames: Int
@@ -31,6 +36,7 @@ public struct ClipPlan: Sendable, Equatable {
         let seconds = min(max(options.seconds, 1), maxSeconds)
         var keep = Int((seconds * Double(sampleRate)).rounded())
         var crossfade: Double?
+        var generate = seconds
         // A musical loop is snapped to a whole number of bars at the tempo,
         // so the loop point lands on a downbeat; `seamlessLoop` then trims
         // the short de-click crossfade back off.
@@ -40,7 +46,9 @@ public struct ClipPlan: Sendable, Equatable {
             let loopFrames = Int((bars * bar * Double(sampleRate)).rounded())
             keep = loopFrames + Int((0.012 * Double(sampleRate)).rounded())
             crossfade = 12
+            generate = Double(keep) / Double(sampleRate)
         }
+        generationSeconds = generate
         keepFrames = keep
         loop = options.loop
         barLockedCrossfadeMs = crossfade

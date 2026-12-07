@@ -167,49 +167,25 @@ private struct CountingGenerator: RandomNumberGenerator {
     #expect(GeneratedAudio(samples: [0, 0], sampleRate: 44_100, channelCount: 2).seed == nil)
 }
 
-// MARK: - Weights files
+// MARK: - Modes
 
-/// A tiny safetensors file: one f32 tensor and, optionally, a source.
-private func safetensors(metadata: [String: String]?) throws -> URL {
-    var header: [String: Any] = ["x": ["dtype": "F32", "shape": [2], "data_offsets": [0, 8]]]
-    if let metadata { header["__metadata__"] = metadata }
-    var json = try JSONSerialization.data(withJSONObject: header, options: [.sortedKeys])
-    json.append(contentsOf: [UInt8](repeating: 0x20, count: (8 - json.count % 8) % 8))
-    var data = Data()
-    var length = UInt64(json.count).littleEndian
-    withUnsafeBytes(of: &length) { data.append(contentsOf: $0) }
-    data.append(json)
-    data.append(contentsOf: [0, 0, 128, 63, 0, 0, 0, 64])     // 1.0, 2.0
-    let url = FileManager.default.temporaryDirectory.appendingPathComponent("sa-\(UUID().uuidString).safetensors")
-    try data.write(to: url)
-    return url
+@Test func modeFollowsInitAudioAndRange() {
+    let clip = GeneratedAudio(samples: [0, 0], sampleRate: 44_100, channelCount: 2)
+    #expect(GenerationOptions().mode == .textToAudio)
+    #expect(GenerationOptions(initAudio: clip).mode == .audioToAudio)
+    #expect(GenerationOptions(initAudio: clip, inpaintRange: 1 ..< 2).mode == .inpainting)
+    let defaults = GenerationOptions()
+    #expect(defaults.apg == 1 && defaults.initNoiseLevel == 1 && defaults.inpaintRange == nil)
 }
 
-@Test func weightsSourceIsReadFromTheHeader() throws {
-    let url = try safetensors(metadata: ["source_repository": "stabilityai/stable-audio-3-small-sfx",
-                                         "source_revision": "05ca3857881c94a2b84026b1111c537d78f5f9f0"])
-    defer { try? FileManager.default.removeItem(at: url) }
-    let source = try StableAudioWeights.source(of: url)
-    #expect(source.repository == "stabilityai/stable-audio-3-small-sfx")
-    #expect(source.revision == "05ca3857881c94a2b84026b1111c537d78f5f9f0")
-}
-
-@Test func weightsWithoutASourceSayNothing() throws {
-    let url = try safetensors(metadata: nil)
-    defer { try? FileManager.default.removeItem(at: url) }
-    #expect(try StableAudioWeights.source(of: url) == .init(repository: nil, revision: nil))
-}
-
-@Test func weightsDigestIsTheFilesSHA256() throws {
-    let url = FileManager.default.temporaryDirectory.appendingPathComponent("sa-\(UUID().uuidString).bin")
-    try Data("abc".utf8).write(to: url)
-    defer { try? FileManager.default.removeItem(at: url) }
-    #expect(try StableAudioWeights.sha256(of: url) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
-}
-
-@Test func notSafetensorsIsRefused() throws {
-    let url = FileManager.default.temporaryDirectory.appendingPathComponent("sa-\(UUID().uuidString).bin")
-    try Data("abc".utf8).write(to: url)
-    defer { try? FileManager.default.removeItem(at: url) }
-    #expect(throws: AudioGenError.self) { _ = try StableAudioWeights.source(of: url) }
+@Test func mlxFilesPerModel() {
+    let medium = StableAudioModel.sa3Medium.mlxFiles
+    #expect(medium?.repository == "stabilityai/stable-audio-3-optimized")
+    #expect(medium?.folder == "MLX")
+    #expect(medium?.required == ["t5gemma_f16.npz", "dit_medium_f16.npz", "same_l_decoder_f32.npz"])
+    #expect(medium?.all.last == "same_l_encoder_f32.npz")
+    #expect(StableAudioModel.sa3SmallSFX.mlxFiles?.dit == "dit_sm-sfx_f16.npz")
+    #expect(StableAudioModel.sa3SmallSFX.mlxFiles?.decoder == "same_s_decoder_f32.npz")
+    #expect(StableAudioModel.sa3SmallMusic.mlxFiles?.encoder == "same_s_encoder_f32.npz")
+    #expect(StableAudioModel.legacyOpenSmall.mlxFiles == nil)
 }

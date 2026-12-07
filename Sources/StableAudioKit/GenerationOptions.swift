@@ -18,7 +18,15 @@ public struct GenerationOptions: Sendable, Equatable {
     public var steps: Int?
 
     /// Classifier-free-guidance scale. `nil` → the model's `defaultCFG`.
+    /// Any value other than 1 runs a second, unconditional branch each step
+    /// (the ``negativePrompt``, or zeros without one).
     public var cfgScale: Double?
+
+    /// Adaptive projected guidance, 0…1, used only when ``cfgScale`` is not 1:
+    /// 1 keeps only the part of the guidance orthogonal to the conditional
+    /// estimate (prevents over-saturation at high guidance, the models'
+    /// default); 0 is plain classifier-free guidance; between blends the two.
+    public var apg: Double
 
     /// Fixed seed for reproducibility, in ``seedRange``. `nil` → a random
     /// one, drawn per generation; the engine reports the seed it used in
@@ -38,22 +46,58 @@ public struct GenerationOptions: Sendable, Equatable {
     /// long blend would smear the beat). `nil` → texture loop (long crossfade).
     public var loopBPM: Double?
 
+    /// Audio to start from: 44.1 kHz, mono or stereo. With it alone the
+    /// request is audio-to-audio (a variation whose closeness is set by
+    /// ``initNoiseLevel``); with ``inpaintRange`` too it is inpainting. It is
+    /// cut or zero-padded to the generated length.
+    public var initAudio: GeneratedAudio?
+
+    /// The schedule's starting noise level, σmax, at least 0.01. 1 is plain
+    /// text-to-audio, and with ``initAudio`` a full regeneration; 0.4–0.8
+    /// keeps more of the init audio. Honoured in every mode, as Stability's
+    /// runner does: below 1 without init audio is a creative effect.
+    public var initNoiseLevel: Double
+
+    /// Seconds of ``initAudio`` to regenerate; the rest is kept exactly.
+    /// Needs ``initAudio``.
+    public var inpaintRange: Range<Double>?
+
     public init(
         seconds: Double = 10,
         steps: Int? = nil,
         cfgScale: Double? = nil,
+        apg: Double = 1,
         seed: Int? = nil,
         negativePrompt: String? = nil,
         loop: Bool = false,
-        loopBPM: Double? = nil
+        loopBPM: Double? = nil,
+        initAudio: GeneratedAudio? = nil,
+        initNoiseLevel: Double = 1,
+        inpaintRange: Range<Double>? = nil
     ) {
         self.seconds = seconds
         self.steps = steps
         self.cfgScale = cfgScale
+        self.apg = apg
         self.seed = seed
         self.negativePrompt = negativePrompt
         self.loop = loop
         self.loopBPM = loopBPM
+        self.initAudio = initAudio
+        self.initNoiseLevel = initNoiseLevel
+        self.inpaintRange = inpaintRange
+    }
+
+    /// What the request does with its inputs.
+    public enum Mode: String, Sendable {
+        case textToAudio, audioToAudio, inpainting
+    }
+
+    /// Text-to-audio, audio-to-audio (``initAudio``) or inpainting
+    /// (``initAudio`` and ``inpaintRange``).
+    public var mode: Mode {
+        guard initAudio != nil else { return .textToAudio }
+        return inpaintRange == nil ? .audioToAudio : .inpainting
     }
 
     /// The seeds an engine draws from when none is given: what fits in an

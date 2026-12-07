@@ -54,6 +54,55 @@ public struct StableAudioModel: Sendable, Equatable {
     /// The sampler this variant expects.
     public let sampler: Sampler
 
+    /// Stability's MLX weights for this model, `nil` for a cloud-only one.
+    public let mlxFiles: MLXFiles?
+
+    /// The `.npz` files Stability publishes for their MLX runner — the files
+    /// `MLXEngine` loads, all in one folder of one repository.
+    public struct MLXFiles: Sendable, Equatable {
+
+        /// The Hugging Face repository holding them (public, ungated).
+        public let repository: String
+
+        /// The folder inside it.
+        public let folder: String
+
+        /// The diffusion transformer (fp16), with the prompt-padding and
+        /// duration conditioner baked in under `cond.`.
+        public let dit: String
+
+        /// The SAME audio decoder (fp32).
+        public let decoder: String
+
+        /// The SAME audio encoder (fp32) — only audio-to-audio and
+        /// inpainting need it.
+        public let encoder: String
+
+        /// The T5Gemma text encoder (fp16) with its SentencePiece tokenizer.
+        public let textEncoder: String
+
+        public init(repository: String = "stabilityai/stable-audio-3-optimized", folder: String = "MLX",
+                    dit: String, decoder: String, encoder: String, textEncoder: String = "t5gemma_f16.npz") {
+            self.repository = repository
+            self.folder = folder
+            self.dit = dit
+            self.decoder = decoder
+            self.encoder = encoder
+            self.textEncoder = textEncoder
+        }
+
+        /// What text-to-audio needs: text encoder, transformer, decoder.
+        public var required: [String] { [textEncoder, dit, decoder] }
+
+        /// Everything, the encoder for audio input included.
+        public var all: [String] { required + [encoder] }
+
+        /// Small (sfx, music): SAME-S codec.
+        static func small(_ dit: String) -> MLXFiles {
+            MLXFiles(dit: dit, decoder: "same_s_decoder_f32.npz", encoder: "same_s_encoder_f32.npz")
+        }
+    }
+
     public init(
         id: String,
         repoID: String,
@@ -66,7 +115,8 @@ public struct StableAudioModel: Sendable, Equatable {
         runsOnMobile: Bool,
         defaultSteps: Int,
         defaultCFG: Double,
-        sampler: Sampler
+        sampler: Sampler,
+        mlxFiles: MLXFiles? = nil
     ) {
         self.id = id
         self.repoID = repoID
@@ -80,6 +130,7 @@ public struct StableAudioModel: Sendable, Equatable {
         self.defaultSteps = defaultSteps
         self.defaultCFG = defaultCFG
         self.sampler = sampler
+        self.mlxFiles = mlxFiles
     }
 
     // MARK: - Curated presets (all Stability Community License)
@@ -93,30 +144,35 @@ public struct StableAudioModel: Sendable, Equatable {
     // models are a different architecture and are superseded by these — kept
     // only as `legacy` reference (cloud tier), not on-device targets.
 
-    /// Stable Audio 3 small-sfx — dedicated SFX, T5Gemma text encoder, up to
-    /// 120s, ~1s/clip. The recommended on-device sound-effects model.
+    /// Stable Audio 3 small-sfx — dedicated SFX, up to 120s. DiT 1024 wide,
+    /// 20 layers, standard attention; SAME-S codec. The recommended on-device
+    /// sound-effects model. The size is the text-to-audio files (1.7 GB).
     public static let sa3SmallSFX = StableAudioModel(
         id: "sa3-small-sfx", repoID: "stabilityai/stable-audio-3-small-sfx",
         displayName: "Stable Audio 3 Small SFX", kind: .soundEffects,
-        maxSeconds: 120, approximateSizeMB: 3_500, license: community,
-        runsOnMobile: true, defaultSteps: 8, defaultCFG: 1.0, sampler: .pingpong)
+        maxSeconds: 120, approximateSizeMB: 1_700, license: community,
+        runsOnMobile: true, defaultSteps: 8, defaultCFG: 1.0, sampler: .pingpong,
+        mlxFiles: .small("dit_sm-sfx_f16.npz"))
 
     /// Stable Audio 3 small-music — music sibling of small-sfx (identical
-    /// architecture, different weights), up to 120s, ~1s/clip.
+    /// architecture, different weights), up to 120s.
     public static let sa3SmallMusic = StableAudioModel(
         id: "sa3-small-music", repoID: "stabilityai/stable-audio-3-small-music",
         displayName: "Stable Audio 3 Small Music", kind: .music,
-        maxSeconds: 120, approximateSizeMB: 3_500, license: community,
-        runsOnMobile: true, defaultSteps: 8, defaultCFG: 1.0, sampler: .pingpong)
+        maxSeconds: 120, approximateSizeMB: 1_700, license: community,
+        runsOnMobile: true, defaultSteps: 8, defaultCFG: 1.0, sampler: .pingpong,
+        mlxFiles: .small("dit_sm-music_f16.npz"))
 
-    /// Stable Audio 3 medium — the top open tier; same family at larger dims
-    /// (embed 1536 / depth 24 / 24 heads). Trained up to ~380s (6.3 min), though
-    /// long clips are heavy with the current O(seq²) decoder. Mac-class.
+    /// Stable Audio 3 medium — the top open tier: DiT 1536 wide, 24 layers,
+    /// differential attention; SAME-L codec. The duration conditioner spans
+    /// 0–384 s. Mac-class. The size is the text-to-audio files (5.2 GB).
     public static let sa3Medium = StableAudioModel(
         id: "sa3-medium", repoID: "stabilityai/stable-audio-3-medium",
         displayName: "Stable Audio 3 Medium", kind: .general,
-        maxSeconds: 380, approximateSizeMB: 10_400, license: community,
-        runsOnMobile: false, defaultSteps: 8, defaultCFG: 1.0, sampler: .pingpong)
+        maxSeconds: 380, approximateSizeMB: 5_200, license: community,
+        runsOnMobile: false, defaultSteps: 8, defaultCFG: 1.0, sampler: .pingpong,
+        mlxFiles: MLXFiles(dit: "dit_medium_f16.npz", decoder: "same_l_decoder_f32.npz",
+                           encoder: "same_l_encoder_f32.npz"))
 
     /// The curated on-device family (Stable Audio 3). One codebase.
     public static let all: [StableAudioModel] = [

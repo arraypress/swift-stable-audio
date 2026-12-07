@@ -2,152 +2,109 @@
 //  MLXEngine.swift
 //  StableAudioKitMLX
 //
-//  On-device Stable Audio via MLX (Mac + iPhone GPU). Loads the converted
-//  clean-keyed weights, builds the ported nets, and runs the full pipeline:
-//
-//      prompt ─▶ [T5Gemma] ─▶ conds ─▶ [DiT ×8 ping-pong] ─▶ [Decoder] ─▶ audio
-//
-//  The neural code is transcribed 1:1 from the MLX-Python port that was matched
-//  to PyTorch offline. Runtime validation of the Swift build needs an Xcode app
-//  (mlx-swift's Metal library only bundles in app builds, not `swift test`).
-//
-//  A `final class` (not an actor) because MLX graph objects are non-Sendable;
-//  `@unchecked Sendable` documents prepare-then-generate use.
+//  Stable Audio 3 on MLX behind `AudioGenEngine`: a `StableAudio3Pipeline`
+//  for the model, plus what every engine shares — the clip plan (length,
+//  bar-snapped loops, de-click fades) and a random seed reported back when
+//  none was asked for.
 //
 
 import Foundation
 import MLX
-// Re-exported so `SATokenizer` (in the core since 1.2.0) is still in scope
-// for code that imports only this module.
-@_exported import StableAudioKit
+import StableAudioKit
 
-/// On-device text-to-audio via the MLX Stable Audio 3 small-sfx model.
+/// On-device Stable Audio 3 through MLX, on Stability's own `.npz` weights.
+///
+/// ```swift
+/// let engine = try MLXEngine(model: .sa3Medium, folder: mlxFolder)
+/// let audio = try await engine.generate(prompt: "loud rain on a tin roof",
+///                                       options: GenerationOptions(seconds: 10, seed: 3))
+/// try audio.wavData.write(to: url)
+/// ```
 public final class MLXEngine: AudioGenEngine, @unchecked Sendable {
 
     public let model: StableAudioModel
-    /// Injected Gemma tokenizer (required before `generate`).
-    public var tokenizer: SATokenizer?
+    public let pipeline: StableAudio3Pipeline
 
-    private var weights: [String: MLXArray]?
-    private var pipeline: SAPipeline?
+    /// What the last clip was generated as: the length the model was told,
+    /// and whether the first try came back broken and was made again.
+    public private(set) var lastRun: (toldSeconds: Double, retried: Bool)?
 
-    private let promptLength = 256          // T5Gemma conditioner max_length
-    private let sampleRate = 44_100
-    private let downsample = 4_096
-
-    public init(_ model: StableAudioModel = .sa3SmallSFX, tokenizer: SATokenizer? = nil) {
+    /// - Parameters:
+    ///   - model: `.sa3Medium`, `.sa3SmallSFX` or `.sa3SmallMusic`.
+    ///   - folder: The folder holding the model's ``StableAudioModel/MLXFiles``
+    ///     (`MLX/` of `stabilityai/stable-audio-3-optimized`). The encoder is
+    ///     needed only for audio input.
+    ///   - precision: The transformer's precision (fp16, as Stability's default).
+    ///   - keepLoaded: Hold every net between clips (faster batches, more memory).
+    public init(model: StableAudioModel, folder: URL, precision: StableAudio3Pipeline.Precision = .float16,
+                keepLoaded: Bool = false) throws {
         self.model = model
-        self.tokenizer = tokenizer
+        pipeline = try StableAudio3Pipeline(model: model, folder: folder, precision: precision, keepLoaded: keepLoaded)
     }
 
-    public var isReady: Bool { pipeline != nil }
+    public var isReady: Bool { true }
 
-    // MARK: - Preparation
-
-    /// Not yet wired: download the converted weights from Hugging Face.
-    public func prepare() async throws {
-        throw AudioGenError.unavailable(
-            "MLXEngine.prepare(): HF download not wired — call prepare(weightsDirectory:) " +
-            "with a directory containing the converted sa3 safetensors.")
-    }
-
-    /// Load a single converted clean-keyed `.safetensors` and build the pipeline.
-    public func prepare(weightsFile: URL) throws {
-        try loadAndBuild([weightsFile])
-    }
-
-    /// Load all `.safetensors` in a directory and build the pipeline.
-    public func prepare(weightsDirectory: URL) throws {
-        let shards = try FileManager.default
-            .contentsOfDirectory(at: weightsDirectory, includingPropertiesForKeys: nil)
-            .filter { $0.pathExtension == "safetensors" }
-        guard !shards.isEmpty else {
-            throw AudioGenError.unavailable("no .safetensors in \(weightsDirectory.path)")
-        }
-        try loadAndBuild(shards)
-    }
-
-    private func loadAndBuild(_ shards: [URL]) throws {
-        var all: [String: MLXArray] = [:]
-        for shard in shards { for (k, v) in try loadArrays(url: shard) { all[k] = v } }
-
-        // If the file is quantized (small download for iPhone), dequantize to
-        // fp16 at load so the nets run unchanged. `dequantized` is lossless
-        // vs the quantized weights; 8-bit is near-lossless vs fp32.
-        if let bitsArr = all["quant.bits"], let grpArr = all["quant.group"] {
-            let bits = bitsArr.asArray(Int32.self)[0]
-            let group = grpArr.asArray(Int32.self)[0]
-            var out: [String: MLXArray] = [:]
-            for (k, v) in all {
-                if k.hasSuffix(".scales") || k.hasSuffix(".biases") || k.hasPrefix("quant.") { continue }
-                if let s = all[k + ".scales"], let b = all[k + ".biases"] {
-                    out[k] = dequantized(v, scales: s, biases: b, groupSize: Int(group), bits: Int(bits)).asType(.float16)
-                } else {
-                    out[k] = v.asType(.float16)
-                }
-            }
-            all = out
-        }
-        self.weights = all
-
-        func sub(_ prefix: String) -> [String: MLXArray] {
-            var d: [String: MLXArray] = [:]
-            for (k, v) in all where k.hasPrefix(prefix) { d[String(k.dropFirst(prefix.count))] = v }
-            return d
-        }
-        guard let pad = all["padding_embedding"], let nw = all["num_w"], let nb = all["num_b"] else {
-            throw AudioGenError.unavailable("weights missing conditioning tensors")
-        }
-        self.pipeline = SAPipeline(
-            t5: SAT5Gemma(w: sub("t5.")),
-            dit: SADiT(w: sub("dit.")),
-            decoder: SADecoder(w: sub("dec.")),
-            paddingEmbedding: pad, numberWeight: nw, numberBias: nb)
-    }
-
-    // MARK: - Generation
+    /// The longest clip the engine makes with this model.
+    public var maxSeconds: Double { model.maxSeconds }
 
     public func generate(prompt: String, options: GenerationOptions) async throws -> GeneratedAudio {
-        guard let pipeline else { throw AudioGenError.notReady }
-        guard let tokenizer else { throw AudioGenError.unavailable("set MLXEngine.tokenizer (a Gemma tokenizer)") }
-        guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw AudioGenError.invalidInput("empty prompt")
-        }
-
-        // Tokenize -> padded ids + mask (max_length 256).
-        var ids = tokenizer.encode(prompt)
-        if ids.count > promptLength { ids = Array(ids.prefix(promptLength)) }
-        let valid = ids.count
-        let idsPadded = ids + Array(repeating: 0, count: promptLength - valid)
-        let mask = (0 ..< promptLength).map { Int32($0 < valid ? 1 : 0) }
-        let idsMLX = MLXArray(idsPadded.map { Int32($0) }).reshaped([1, promptLength])
-        let maskMLX = MLXArray(mask).reshaped([1, promptLength])
-
-        // How many samples to keep, and how to finish them (shared with the
-        // Core AI engine): a musical loop is snapped to whole bars.
-        let plan = ClipPlan(options: options, maxSeconds: model.maxSeconds, sampleRate: sampleRate)
-        let keepSamples = plan.keepFrames
-
-        // Like the reference pipeline, render a few seconds MORE than we keep and
-        // crop back — the model puts a tone artifact on its final frame, so the
-        // margin frames push that artifact into the discarded tail.
-        let condSeconds = Float(Double(keepSamples) / Double(sampleRate))
-        let margin: Float = 3
-        var frames = Int(((condSeconds + margin) * Float(sampleRate) / Float(downsample)).rounded())
-        frames = max(2, frames + (frames & 1))          // round up to even
-
-        // No seed asked for is a random one, not seed 0 — and it is reported
-        // back on the audio, so a take somebody liked can be made again.
+        let plan = ClipPlan(options: options, maxSeconds: maxSeconds, sampleRate: StableAudio3Pipeline.sampleRate)
+        // No seed asked for is a random one, reported back on the audio.
         let seed = options.resolvedSeed()
-        let audio = pipeline.generate(
-            ids: idsMLX, mask: maskMLX, seconds: condSeconds,
-            frames: frames, seed: UInt64(max(0, seed)))
-        eval(audio)
+        guard seed >= 0 else { throw AudioGenError.invalidInput("seed \(seed) is negative") }
+        var told = Self.toldSeconds(plan.generationSeconds, model: model)
+        var request = StableAudio3Pipeline.Request(
+            prompt: prompt, negativePrompt: options.negativePrompt, seconds: told,
+            steps: options.steps ?? model.defaultSteps, cfgScale: options.cfgScale ?? model.defaultCFG,
+            apg: options.apg, seed: UInt64(seed), initAudio: options.initAudio,
+            initNoiseLevel: options.initNoiseLevel, inpaintRange: options.inpaintRange)
+        var planar = try pipeline.render(request).asArray(Float.self)
+        // A broken take is mostly full-scale noise. One more try, told a
+        // second longer, which has always come back clean.
+        var retried = false
+        if Self.isBroken(planar), told + 1 <= max(model.maxSeconds, told) {
+            told += 1
+            request.seconds = told
+            planar = try pipeline.render(request).asArray(Float.self)
+            retried = true
+        }
+        lastRun = (told, retried)
+        guard !planar.contains(where: { !$0.isFinite }) else {
+            throw AudioGenError.decodingFailed("the model produced non-finite samples")
+        }
+        let frames = planar.count / 2
+        var interleaved = [Float](repeating: 0, count: planar.count)
+        for f in 0..<frames {
+            interleaved[2 * f] = planar[f]
+            interleaved[2 * f + 1] = planar[frames + f]
+        }
+        return plan.finish(GeneratedAudio(samples: interleaved, sampleRate: StableAudio3Pipeline.sampleRate,
+                                          channelCount: 2, seed: seed))
+    }
 
-        // (1, 2, Nfull) -> crop to the kept length -> interleaved [Float].
-        let keep = min(audio.dim(2), keepSamples)
-        let stereoNT = audio[0].transposed(axes: [1, 0])[0 ..< keep]   // (keep, 2)
-        let interleaved = stereoNT.reshaped([keep * 2]).asArray(Float.self)
-        return plan.finish(GeneratedAudio(samples: interleaved, sampleRate: sampleRate, channelCount: 2, seed: seed))
+    // MARK: - The length the model is told
+
+    /// The length the model is told for a clip of `seconds`; what is
+    /// generated beyond the clip is cut off.
+    ///
+    /// The small models come back as full-scale noise for some lengths,
+    /// whatever the prompt or seed: 0.2–1.3 s, 1.6–1.8, 2.2, 2.8, 3.8, 4.6–4.8
+    /// and 7.2 among those scanned (Stability's runner does the same). Whole
+    /// seconds from 8 up all came back clean, so they are told a whole number
+    /// of seconds, at least 8. Medium was clean at every length scanned.
+    public static func toldSeconds(_ seconds: Double, model: StableAudioModel) -> Double {
+        guard model != .sa3Medium else { return seconds }
+        return max(minimumSmallSeconds, (seconds - 1e-9).rounded(.up))
+    }
+
+    /// The shortest length the small models are told.
+    public static let minimumSmallSeconds: Double = 8
+
+    /// Whether a take is the broken kind: over 2% of its samples at or past
+    /// full scale (a broken one is 50–85%, a clean one under 0.2%).
+    public static func isBroken(_ samples: [Float]) -> Bool {
+        guard !samples.isEmpty else { return false }
+        let loud = samples.reduce(0) { $0 + (abs($1) >= 0.999 ? 1 : 0) }
+        return Double(loud) / Double(samples.count) > 0.02
     }
 }
